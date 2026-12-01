@@ -273,7 +273,7 @@ var PALETTE=['#FFD23F','#5CE1E6','#B8F26B','#FFFFFF','#FF7EC8','#A9B8FF','#FFB06
 var PINK='#FF7EC8', RUNNERS={kai:1,harry:1,damon:1,leo:1};    /* Zion은 핑크, 이 넷은 헤어밴드와 러닝화 */
 var NIGHT='#0D1422', TRACK='#B5432E', CHALK='#F3EEE4', FLOOD='#FFD23F', CHAR='#1B1B1B', TURF='#1E5F45';
 var BAND=3.2, TICK=1/30, LAP=150, RR=14, LS=(LAP-2*Math.PI*RR)/2, RIN=6;      /* 한 바퀴 150m: 직선 두 개 + 반원 두 개 */
-var MAXN=12, PHOTO=.125, PWAIT=1;                         /* 0.125초(약 1m) 안쪽 차이면 사진 판독 */
+var MAXN=12, PHOTO=.125, PWAIT=3, CLOSE=.25;              /* 0.125초(약 1m) 안쪽 차이면 사진 판독(3초 판독 중), 0.25초(약 2m) 안쪽이면 슬로모션 */
 var reduce=window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 var $=function(id){return document.getElementById(id);};
@@ -358,7 +358,6 @@ function simulate(seed){
   for(i=0;i<LAPS;i++){
     skills.push({t:est*(.12+.2*R()),kind:'boost',done:false},{t:est*(.4+.25*R()),kind:'boost',done:false});
     if(R()<.6)skills.push({t:est*(.3+.4*R()),kind:'blink',done:false});
-    if(R()<.5)skills.push({t:est*(.35+.35*R()),kind:'swap',done:false});
   }
   function startBoost(r,kind){r.boost=1.3;r.boosts.push({t0:t,t1:t+1.3});events.push({t:t,type:kind,a:r.id});}
   function backFirst(){return rs.filter(function(r){return r.fin<0&&r.st==='run'&&r.x<D-12&&r.boost<=0;}).sort(function(p,q){return p.x-q.x;});}
@@ -501,7 +500,9 @@ function simulate(seed){
     if(gap<PHOTO&&(!photo||gap<photo.gap))photo={gap:gap,a:target.finT<r.finT?target:r,b:target.finT<r.finT?r:target,at:Math.max(r.fin,target.fin)};
   });
   if(photo){var bi=Math.min(photo.b.xs.length-1,Math.round(photo.b.fin/TICK));photo.dist=photo.gap*Math.max(2,(photo.b.xs[bi]-photo.b.xs[bi-1])/TICK);}
-  return {rs:rs,obs:obs,bolts:bolts,events:events,target:target,fPrev:fPrev,fK:target.fin,photo:photo,end:(photo?photo.at:target.fin)+2.2};
+  /* 아슬아슬한지: 당첨 선수와 바로 앞뒤 순위 선수가 CLOSE초 안에 들어왔을 때만 결승선 슬로모션을 건다 */
+  var near=1e9;rs.forEach(function(r){if(Math.abs(r.place-K)===1)near=Math.min(near,Math.abs(r.finT-target.finT));});
+  return {rs:rs,obs:obs,bolts:bolts,events:events,target:target,fPrev:fPrev,fK:target.fin,photo:photo,close:near<CLOSE,end:(photo?photo.at:target.fin)+2.2};
 }
 function xAt(r,T){
   var f=T/TICK,i=Math.floor(f),n=r.xs.length;
@@ -1224,7 +1225,7 @@ function update(dt){
   for(i=0;i<N;i++)laneF[i]+=(lanes[i]-laneF[i])*k;
   if(pf&&pf.done)pf.t+=dt;
   if(state==='run'&&pf&&!pf.done){
-    /* 판독 순서: 1초 동안 '판독 중'(선수들은 슬로모션으로 선을 지나간다) → 사진이 인화되고 기록 표시 → 당첨 발표. 사진은 결과 뒤에도 남는다 */
+    /* 판독 순서: 3초 동안 '판독 중'(선수들은 슬로모션으로 선을 지나간다) → 사진이 인화되고 기록 표시 → 당첨 발표. 사진은 결과 뒤에도 남는다 */
     pf.t+=dt;
     playT=Math.min(sim.end-.05,playT+dt*(reduce?1:.17));
     while(evIdx<sim.events.length&&sim.events[evIdx].t<=playT)fire(sim.events[evIdx++]);
@@ -1234,14 +1235,14 @@ function update(dt){
     if(pf.t>PWAIT+.9){pf.done=true;impact(sim.target);}
   }else if(state==='run'){
     var sp=BASE*speedX,Tg=sim.target,rate=sp,dist=D-xAt(Tg,playT),lo=Math.min(.17,sp);   /* 배속은 달리는 구간에만 걸리고 결승선 슬로모션은 언제나 같은 속도다 */
-    /* 당첨 순간 슬로모션: 결승선 8m 앞부터 서서히 느려져 통과 직후까지 이어진다 */
+    /* 당첨 순간 슬로모션: 아슬아슬한 경기만 결승선 8m 앞부터 서서히 느려져 통과 직후까지 이어진다 */
     var slowNow=false,Ph=sim.photo,dl=Ph?D-xAt(Ph.a,playT):99;
     if(Ph&&!reduce&&playT<Ph.at&&dl<8){                          /* 접전이면 둘 중 앞선 선수가 결승선 8m 앞에 올 때부터 느려진다 */
       rate=dl>1.5?lo+(sp-lo)*(dl-1.5)/6.5:lo;slowNow=true;
     }else if(playT>=sim.fPrev&&playT<sim.fK){
       if(K===N&&N>1&&dist>8)rate=2.4*speedX;
-      else if(dist<8&&!reduce){rate=dist>1.5?lo+(sp-lo)*(dist-1.5)/6.5:lo;slowNow=true;}
-    }else if(playT>=sim.fK&&playT<sim.fK+.4&&!reduce&&!quiet){rate=.17;slowNow=true;}
+      else if(dist<8&&!reduce&&sim.close){rate=dist>1.5?lo+(sp-lo)*(dist-1.5)/6.5:lo;slowNow=true;}
+    }else if(playT>=sim.fK&&playT<sim.fK+.4&&!reduce&&!quiet&&sim.close){rate=.17;slowNow=true;}
     if(slowNow&&!slowOn){tone(60,.25,'sine',.3);tone(60,.25,'sine',.3,.32);ledEl.textContent='결승선 직전 · '+(Ph?Ph.a.name+' vs '+Ph.b.name:Tg.name);ledAt=Date.now();}
     slowOn=slowNow;
     if(drift&&!slowNow){var fix=Math.max(-dt*rate*.3,Math.min(dt*rate*.3,drift));playT+=fix;drift-=fix;}else if(slowNow)drift=0;
