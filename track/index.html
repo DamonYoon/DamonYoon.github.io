@@ -256,7 +256,6 @@ button:focus-visible{outline:3px solid var(--chalk);outline-offset:3px}
   <p class="credit">구슬을 떨어뜨려 뽑는 lazygyu의 <a href="https://github.com/lazygyu/roulette">Marble Roulette</a>에서 영감을 받아 만든 별개의 달리기 버전입니다.</p>
 </main>
 
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 (function(){
 'use strict';
@@ -1276,13 +1275,15 @@ function play(spec,elapsed){
   state='run';kick();
 }
 
-/* ---------- 함께 보기: 서버 없이 초대 코드만으로 맞춘다 ----------
-   초대 코드 = 경기 코드 8자(자리와 경기를 정하는 4자 + 출발 시각 4자, 1초 단위) + 참가자와 설정을 담은 꼬리.
-   같은 초대 코드를 가진 화면은 같은 시각에 같은 경기를 재생한다. */
+/* ---------- 함께 보기 ----------
+   방장과 입장자는 서로 직접 잇지 않고, 공개 중계 서버의 방 코드 채널에 글을 올리고 받는다.
+   방장은 방의 상태(명단, 자리, 의상, 경기 시드와 출발 시각)를 통째로 올리고, 입장자는 그것을 받아 같은 경기를 같은 시각에 재생한다. */
 var rbMsg=$('rbMsg'),codeIn=$('code');
-var ALPHA='abcdefghjkmnpqrstuvwxyz23456789',PREFIX='nantu-track-v1-';
+var ALPHA='abcdefghjkmnpqrstuvwxyz23456789',PREFIX='nantu-track-v1/';
+/* 중계 서버: 누구나 쓸 수 있는 공개 MQTT 서버 세 곳에 동시에 붙는다. 한 곳이 죽어도 나머지로 이어진다. */
+var RELAYS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://test.mosquitto.org:8081/mqtt'];
 var seat9=0,outfit=0;                           /* 방장이 고른 자리 번호(0 = 적은 순서)와 의상 번호(0~15) */
-var net={peer:null,conns:[],conn:null,code:'',n:1,tries:0};   /* peer: 내 연결점, conns: (방장) 들어온 사람들, conn: (입장자) 방장과의 연결 */
+var net=blankNet();
 var DEFAULT={names:['선수1','선수2','선수3','선수4','선수5','선수6'],k:0,laps:1,prize:''};
 function msg(t){rbMsg.textContent=t;}
 function setHash(h){try{if(location.hash!==h)location.hash=h;}catch(e){}}
@@ -1307,93 +1308,233 @@ function newCode(){var c='',i;for(i=0;i<4;i++)c+=ALPHA[rand(31)];return c;}
 /* 방에 있는 동안은 화면이 꺼지지 않게 한다. 화면이 꺼지면 연결이 끊기기 때문이다. */
 function keepAwake(){try{if(navigator.wakeLock&&mode!=='lobby'&&document.visibilityState==='visible')navigator.wakeLock.request('screen').catch(function(){});}catch(e){}}
 document.addEventListener('visibilitychange',keepAwake);
-function netClose(){
-  try{if(net.peer)net.peer.destroy();}catch(e){}
-  net={peer:null,conns:[],conn:null,code:'',n:1,tries:0};
+function blankNet(){return {link:null,code:'',n:1,tries:0,me:'',host:'',guests:{},off:null,last:0,key:'',timer:0,ticks:0,stale:false};}
+function newId(){var c='',i;for(i=0;i<8;i++)c+=ALPHA[rand(31)];return c;}
+
+/* ---------- 중계 서버 한 곳과의 연결 (MQTT 3.1.1 over WebSocket, 필요한 만큼만 구현) ---------- */
+var utf8e=new TextEncoder(),utf8d=new TextDecoder();
+function mqStr(text){var b=utf8e.encode(text),o=new Uint8Array(b.length+2);o[0]=b.length>>8;o[1]=b.length&255;o.set(b,2);return o;}
+function mqPacket(head,parts){
+  var len=0,n,d,pre=[],o,at;
+  parts.forEach(function(x){len+=x.length;});
+  n=len;do{d=n%128;n=Math.floor(n/128);pre.push(n?d|128:d);}while(n);
+  o=new Uint8Array(1+pre.length+len);o[0]=head;o.set(pre,1);at=1+pre.length;
+  parts.forEach(function(x){o.set(x,at);at+=x.length;});
+  return o;
 }
-/* 방의 현재 상태. 방장이 바꿀 때마다, 그리고 누가 새로 들어올 때마다 통째로 보낸다. */
+function Relay(url,topics,onMsg,onUp){
+  var self={up:false},dead=false,ws=null,buf=new Uint8Array(0),pingId=0,retryId=0,wait=700,lastIn=0;
+  function drop(){
+    self.up=false;clearInterval(pingId);pingId=0;
+    if(ws){ws.onopen=ws.onmessage=ws.onclose=ws.onerror=null;try{ws.close();}catch(e){}ws=null;}
+  }
+  function again(){
+    drop();if(dead)return;
+    clearTimeout(retryId);retryId=setTimeout(open,wait);wait=Math.min(wait*1.7,6000);
+  }
+  function put(bytes){try{if(ws&&ws.readyState===1){ws.send(bytes);return true;}}catch(e){}return false;}
+  function open(){
+    if(dead)return;
+    drop();
+    try{ws=new WebSocket(url,'mqtt');}catch(e){ws=null;again();return;}
+    ws.binaryType='arraybuffer';buf=new Uint8Array(0);
+    ws.onopen=function(){                                        /* CONNECT: 깨끗한 세션, 30초 keepalive, 임의의 접속 이름 */
+      put(mqPacket(0x10,[mqStr('MQTT'),new Uint8Array([4,2,0,30]),mqStr('nt'+newId()+newId())]));
+    };
+    ws.onmessage=function(e){
+      if(typeof e.data==='string')return;
+      lastIn=Date.now();
+      var inc=new Uint8Array(e.data),m=new Uint8Array(buf.length+inc.length);
+      m.set(buf,0);m.set(inc,buf.length);buf=m;
+      try{parse();}catch(x){again();}
+    };
+    ws.onclose=ws.onerror=function(){again();};
+  }
+  function parse(){                                              /* 웹소켓 프레임과 MQTT 패킷의 경계는 다를 수 있어 모아서 자른다 */
+    for(;;){
+      if(buf.length<2)return;
+      var len=0,mul=1,i=1,b;
+      do{
+        if(i>=buf.length)return;
+        if(i>4)throw new Error('len');
+        b=buf[i++];len+=(b&127)*mul;mul*=128;
+      }while(b&128);
+      if(buf.length<i+len)return;
+      var type=buf[0]>>4,flags=buf[0]&15,body=buf.subarray(i,i+len);
+      buf=buf.slice(i+len);
+      if(type===2){                                              /* CONNACK → 구독 */
+        if(body[1]!==0)throw new Error('refused');
+        var subs=[new Uint8Array([0,1])];
+        topics.forEach(function(t){subs.push(mqStr(t),new Uint8Array([0]));});
+        put(mqPacket(0x82,subs));
+      }else if(type===9){                                        /* SUBACK → 이제 쓸 수 있다 */
+        self.up=true;wait=700;
+        clearInterval(pingId);pingId=setInterval(function(){
+          if(Date.now()-lastIn>50000||!put(new Uint8Array([0xC0,0])))again();   /* 답이 오래 없으면 죽은 연결로 보고 다시 건다 */
+        },20000);
+        onUp(self);
+      }else if(type===3){                                        /* PUBLISH */
+        var tl=body[0]<<8|body[1],at=2+tl+((flags>>1&3)?2:0);
+        if(at>body.length)continue;
+        try{onMsg(utf8d.decode(body.subarray(2,2+tl)),utf8d.decode(body.subarray(at)));}catch(x){try{console.warn('[room]',x);}catch(y){}}
+      }
+    }
+  }
+  self.pub=function(topic,text){return self.up&&put(mqPacket(0x30,[mqStr(topic),utf8e.encode(text)]));};
+  self.poke=function(){                                          /* 화면이 돌아왔을 때: 끊겼으면 바로 다시 걸고, 붙어 보이면 살아 있는지 찔러 본다 */
+    if(dead)return;
+    if(!ws){wait=700;clearTimeout(retryId);open();return;}
+    if(!self.up)return;
+    var asked=Date.now(),mine=ws;
+    put(new Uint8Array([0xC0,0]));
+    setTimeout(function(){if(!dead&&ws===mine&&lastIn<asked)again();},4000);
+  };
+  self.close=function(){dead=true;clearTimeout(retryId);put(new Uint8Array([0xE0,0]));drop();};
+  open();
+  return self;
+}
+/* 세 중계 서버를 하나처럼 쓴다. 같은 글이 여러 서버로 겹쳐 오면 한 번만 넘긴다. */
+function Link(topics,onMsg,onUp){
+  var seen={},count=0,seq=0,tag=newId(),relays;
+  relays=RELAYS.map(function(url){
+    return Relay(url,topics,function(topic,text){
+      var m;try{m=JSON.parse(text);}catch(e){return;}
+      if(!m||typeof m!=='object'||typeof m.i!=='string'||seen[m.i])return;
+      if(++count>600){seen={};count=0;}
+      seen[m.i]=1;
+      onMsg(topic,m);
+    },onUp);
+  });
+  return {
+    up:function(){return relays.some(function(r){return r.up;});},
+    send:function(topic,m){m.i=tag+(++seq);var text=JSON.stringify(m),ok=false;relays.forEach(function(r){if(r.pub(topic,text))ok=true;});return ok;},
+    poke:function(){relays.forEach(function(r){r.poke();});},
+    close:function(){relays.forEach(function(r){r.close();});}
+  };
+}
+document.addEventListener('visibilitychange',function(){        /* 화면을 다시 켜면 끊긴 연결을 곧바로 다시 잡는다 */
+  if(document.visibilityState!=='visible'||!net.link)return;
+  net.link.poke();
+  if(isHost)broadcast();else if(net.host)net.link.send(PREFIX+net.code+'/g',{t:'hi',id:net.me});
+});
+
+function netClose(){
+  if(net.link){
+    try{
+      if(isHost)net.link.send(PREFIX+net.code+'/h',{t:'end',h:net.me});
+      else if(net.host)net.link.send(PREFIX+net.code+'/g',{t:'bye',id:net.me});
+    }catch(e){}
+    net.link.close();
+  }
+  clearInterval(net.timer);
+  net=blankNet();
+}
+/* 방의 현재 상태. 방장이 바꿀 때마다, 누가 새로 들어올 때마다, 그리고 3초마다 통째로 보낸다. */
+function headCount(){
+  var now=Date.now(),n=1,id;
+  for(id in net.guests){if(now-net.guests[id]>16000)delete net.guests[id];else n++;}
+  return n;
+}
 function snapshot(){
-  var n=net.conns.length+1;
-  if(mode==='room'&&clock)return {t:'start',cfg:wire(clock.cfg),seed:clock.spec.seed,at:clock.t0,now:Date.now(),n:n};
-  return {t:'setup',cfg:wire(readForm()||saved()),n:n};
+  var n=headCount();
+  if(mode==='room'&&clock)return {t:'start',h:net.me,cfg:wire(clock.cfg),seed:clock.spec.seed,at:clock.t0,now:Date.now(),n:n};
+  return {t:'setup',h:net.me,cfg:wire(readForm()||saved()),now:Date.now(),n:n};
 }
 function broadcast(){
-  if(!isHost||!net.peer)return;
-  net.conns=net.conns.filter(function(c){return c.open;});
+  if(!isHost||!net.link||!net.code)return;
   var m=snapshot();
-  net.conns.forEach(function(c){try{c.send(m);}catch(e){}});
-  net.n=net.conns.length+1;showPeers();
+  net.n=m.n;showPeers();
+  net.link.send(PREFIX+net.code+'/h',m);
 }
-/* 방장: 방 코드로 된 이름표를 달고 손님을 기다린다 */
+/* 방장: 방 코드로 된 채널을 열고 손님의 인사를 기다린다 */
 function openRoom(done){
-  if(typeof Peer!=='function'){done(false);return;}
-  var code=newCode(),peer,settled=false,timer;
+  var code=newCode(),me=newId(),settled=false,probing=false,timer,link,base=PREFIX+code;
   function fin(ok){
     if(settled)return;settled=true;clearTimeout(timer);
-    if(!ok){try{peer.destroy();}catch(e){}net.peer=null;net.code='';}
-    done(ok);
+    if(!ok){link.close();net=blankNet();done(false);return;}
+    net.timer=setInterval(function(){
+      if(++net.ticks%3===0&&isHost)broadcast();
+    },1000);
+    done(true);broadcast();
   }
-  try{peer=new Peer(PREFIX+code);}catch(e){done(false);return;}
-  net.peer=peer;net.code=code;net.conns=[];
-  timer=setTimeout(function(){fin(false);},9000);
-  peer.on('open',function(){fin(true);});
-  peer.on('connection',function(conn){
-    conn.on('open',function(){net.conns.push(conn);broadcast();});
-    conn.on('close',function(){net.conns=net.conns.filter(function(c){return c!==conn;});broadcast();});
-    conn.on('error',function(e){try{console.warn('[room] guest link error',e&&e.type,e);}catch(x){}});
-  });
-  peer.on('disconnected',function(){try{if(!peer.destroyed)peer.reconnect();}catch(e){}});
-  peer.on('error',function(err){
-    try{console.warn('[room] host error',err&&err.type,err);}catch(x){}
-    if(settled)return;
-    if(err&&err.type==='unavailable-id'&&net.tries++<4){               /* 이미 쓰이는 코드면 다른 코드로 다시 */
-      settled=true;clearTimeout(timer);try{peer.destroy();}catch(e){}openRoom(done);return;
-    }
-    fin(false);
-  });
-}
-/* 입장자: 방 코드의 이름표를 찾아 방장에게 직접 연결한다 */
-function joinRoom(code,done){
-  if(typeof Peer!=='function'){done('lib');return;}
-  var peer,settled=false,timer,stage='중계 서버 연결';
-  function fin(err,detail){
+  function clash(){                                              /* 같은 코드를 쓰는 방이 이미 있으면 다른 코드로 다시 */
     if(settled)return;settled=true;clearTimeout(timer);
-    if(err){try{peer.destroy();}catch(e){}net.peer=null;net.conn=null;net.code='';}
-    done(err,stage+(detail?' · '+detail:''));
+    var tries=net.tries+1;link.close();net=blankNet();net.tries=tries;
+    if(tries<5)openRoom(done);else done(false);
   }
-  try{peer=new Peer();}catch(e){done('lib');return;}
-  net.peer=peer;net.code=code;
-  timer=setTimeout(function(){fin('net','시간 초과');},20000);
-  peer.on('open',function(){
-    stage='방장에게 연결';msg('중계 서버에 연결됐습니다. 방장에게 연결하는 중입니다.');
-    var conn=peer.connect(PREFIX+code);
-    net.conn=conn;
-    conn.on('open',function(){fin(null);});
-    conn.on('data',onHostData);
-    conn.on('close',function(){if(settled&&net.conn===conn)lostHost();});
-    conn.on('error',function(e){fin('net',e&&e.type?e.type:'연결 오류');});
+  var tries=net.tries;net=blankNet();net.tries=tries;net.code=code;net.me=me;
+  link=net.link=Link([base+'/h',base+'/g'],function(topic,m){
+    if(net.link!==link)return;
+    if(topic===base+'/h'){if(m.h!==me&&!settled)clash();return;}
+    if(typeof m.id!=='string'||m.id.length>16||m.id===me)return;
+    if(m.t==='bye'){delete net.guests[m.id];broadcast();return;}
+    if(m.t!=='hi'&&m.t!=='here')return;
+    var fresh=!net.guests[m.id];
+    if(fresh&&Object.keys(net.guests).length>=98)return;
+    net.guests[m.id]=Date.now();
+    if(settled&&(fresh||m.t==='hi'))broadcast();
+  },function(){
+    if(net.link!==link||settled||probing)return;
+    probing=true;clearTimeout(timer);
+    link.send(base+'/g',{t:'hi',id:me});                         /* 먼저 있던 방장이 있으면 이 인사에 답한다 */
+    timer=setTimeout(function(){fin(true);},900);
   });
-  peer.on('disconnected',function(){try{if(!peer.destroyed)peer.reconnect();}catch(e){}});
-  peer.on('error',function(err){
-    var type=err&&err.type?err.type:'unknown';
-    try{console.warn('[room] join error',type,err);}catch(e){}
-    fin(type==='peer-unavailable'?'none':'net',type);
+  timer=setTimeout(function(){fin(false);},10000);
+}
+/* 입장자: 방 코드의 채널에 인사를 보내고 방장의 답을 기다린다 */
+function joinRoom(code,done){
+  var settled=false,timer,hello,link,base=PREFIX+code,stage='중계 서버 연결';
+  function fin(err,detail){
+    if(settled)return;settled=true;clearTimeout(timer);clearInterval(hello);
+    if(err){link.close();net=blankNet();done(err,stage+(detail?' · '+detail:''));return;}
+    net.timer=setInterval(function(){
+      net.ticks++;
+      if(net.ticks%5===0)link.send(base+'/g',{t:'here',id:net.me});
+      var quiet=Date.now()-net.last>15000;
+      if(quiet&&!net.stale){net.stale=true;link.poke();msg('방장의 신호가 잠시 끊겼습니다. 방장이 화면을 껐거나 다른 앱으로 넘어갔을 수 있습니다. 신호가 다시 잡히면 그대로 이어집니다.');}
+    },1000);
+    done(null);
+  }
+  function hi(){link.send(base+'/g',{t:'hi',id:net.me});}
+  net=blankNet();net.code=code;net.me=newId();
+  link=net.link=Link([base+'/h'],function(topic,m){
+    if(net.link!==link||topic!==base+'/h'||typeof m.h!=='string')return;
+    if(net.host&&m.h!==net.host)return;                          /* 처음 답한 방장의 말만 듣는다 */
+    if(m.t==='end'){if(settled&&net.host)lostHost();return;}
+    if(!checkCfg(m.cfg)||typeof m.now!=='number')return;
+    if(!net.host){net.host=m.h;fin(null);}
+    onHostData(m);
+  },function(){
+    if(net.link!==link)return;
+    if(!settled&&stage==='중계 서버 연결'){stage='방장 응답 대기';msg('중계 서버에 연결됐습니다. 방장의 응답을 기다리는 중입니다.');}
+    hi();
   });
+  hello=setInterval(function(){if(link.up())hi();},1500);
+  timer=setTimeout(function(){fin(link.up()?'none':'net','시간 초과');},12000);
 }
 /* 방장이 보낸 상태를 받아 내 화면을 맞춘다. 받은 값은 믿지 않고 형식을 검사한다. */
 function onHostData(m){
   if(isHost||!m||typeof m!=='object')return;
   var cfg=checkCfg(m.cfg);if(!cfg)return;
   if(typeof m.n==='number')net.n=Math.max(1,Math.min(99,m.n|0));
+  /* 방장 시계와 내 시계의 차이. 가장 빨리 도착한 글이 지연이 가장 적으므로 최솟값을 쓴다. */
+  var d=Date.now()-m.now;
+  if(net.off===null||d<net.off)net.off=d;
+  net.last=Date.now();
+  if(net.stale){net.stale=false;msg('방장과 다시 연결됐습니다.');}
+  var key=m.t+'|'+(m.t==='start'?m.seed+'|'+m.at+'|':'')+JSON.stringify(wire(cfg));
+  if(key===net.key){showPeers();return;}                         /* 3초마다 오는 같은 상태는 다시 그리지 않는다 */
   if(m.t==='setup'){
+    net.key=key;
     var same=mode==='setup'&&NAMES.length===cfg.names.length&&NAMES.join('\n')===cfg.names.join('\n'),keep=laneF.slice();
     if(mode!=='setup'||clock){clearRace();clock=null;mode='setup';}
     useCfg(cfg);seatsOf(null,cfg);
     if(same)laneF=keep;else{laneF=lanes.slice();snapCam();}       /* 같은 명단이면 자리가 스르륵 바뀌는 모습을 보여 준다 */
     renderBar();syncBtn();kick();draw();
     led('방장이 준비 중입니다 · 자리와 의상이 바뀌면 바로 보입니다');
-  }else if(m.t==='start'&&typeof m.seed==='number'&&typeof m.at==='number'&&typeof m.now==='number'){
-    var seed=Math.abs(m.seed|0)%2147483647,t0=Date.now()+(m.at-m.now);   /* 방장 시계 기준 남은 시간만 쓰므로 폰 시계가 달라도 맞는다 */
+  }else if(m.t==='start'&&typeof m.seed==='number'&&typeof m.at==='number'){
+    net.key=key;
+    var seed=Math.abs(m.seed|0)%2147483647,t0=m.at+net.off;      /* 방장 시계의 출발 시각을 내 시계로 옮긴다. 폰 시계가 달라도 맞는다 */
     if(!(clock&&mode==='room'&&clock.spec.seed===seed))startRace(cfg,seed,t0);
   }
   showPeers();
@@ -1401,7 +1542,7 @@ function onHostData(m){
 function lostHost(){
   var code=net.code;
   toLobby();codeIn.value=code.toUpperCase();
-  msg('방장과의 연결이 끊겼습니다. 방장이 방을 닫았거나 화면을 껐을 수 있습니다. 방이 아직 열려 있다면 다시 입장해 주세요.');
+  msg('방장이 방을 닫았습니다.');
 }
 /* 방장 설정 폼 */
 function parseNames(text){
@@ -1536,14 +1677,13 @@ function roomCodeOf(text){var c=String(text||'').toLowerCase().replace(/[^a-z0-9
 function doJoin(raw){
   var code=roomCodeOf(raw);
   if(!code){msg('방 코드는 영문과 숫자 4자리입니다.');codeIn.focus();return;}
-  if(net.peer)return;
+  if(net.link)return;
   $('jn').disabled=$('mk').disabled=true;msg('방에 연결하는 중입니다.');
   joinRoom(code,function(err,where){
     $('jn').disabled=$('mk').disabled=false;
     if(err){
       msg((err==='none'?'그 코드로 열린 방을 찾지 못했습니다. 코드가 맞는지, 방장이 방을 열어 둔 상태인지 확인해 주세요.'
-         :err==='lib'?'연결 기능을 불러오지 못했습니다. 인터넷 연결을 확인하고 새로고침해 주세요.'
-         :'방에 연결하지 못했습니다. 와이파이와 데이터를 바꿔서 다시 시도해 보세요.')+(where?' [멈춘 곳: '+where+']':''));
+         :'중계 서버에 연결하지 못했습니다. 인터넷 연결을 확인하고 다시 시도해 주세요.')+(where?' [멈춘 곳: '+where+']':''));
       return;
     }
     clearRace();mode='setup';isHost=false;clock=null;
@@ -1559,14 +1699,14 @@ function wake(){                                              /* 소리를 켜 �
   try{ac=ac||new (window.AudioContext||window.webkitAudioContext)();ac.resume();}catch(e){}
 }
 $('mk').addEventListener('click',function(){
-  if(net.peer)return;
+  if(net.link)return;
   wake();$('mk').disabled=$('jn').disabled=true;msg('방을 여는 중입니다.');
   net.tries=0;
   openRoom(function(ok){
     $('mk').disabled=$('jn').disabled=false;
     toSetup();keepAwake();
     if(ok)setHash('#'+net.code.toUpperCase());
-    else msg('방 서버에 연결하지 못해 혼자 모드로 열었습니다. 이 화면에서 돌릴 수는 있지만 다른 사람은 들어올 수 없습니다. 잠시 뒤 나갔다가 방을 다시 만들어 보세요.');
+    else msg('중계 서버에 연결하지 못해 혼자 모드로 열었습니다. 이 화면에서 돌릴 수는 있지만 다른 사람은 들어올 수 없습니다. 잠시 뒤 나갔다가 방을 다시 만들어 보세요.');
   });
 });
 $('jn').addEventListener('click',function(){wake();doJoin(codeIn.value);});
@@ -1640,7 +1780,7 @@ $('cp').addEventListener('click',function(){
 });
 window.addEventListener('hashchange',function(){
   var code=hashCode();
-  if(code&&mode==='lobby'&&!net.peer){codeIn.value=code.toUpperCase();doJoin(code);}
+  if(code&&mode==='lobby'&&!net.link){codeIn.value=code.toUpperCase();doJoin(code);}
 });
 
 /* ---------- 시작 ---------- */
