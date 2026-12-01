@@ -192,7 +192,7 @@ button:focus-visible{outline:3px solid var(--chalk);outline-offset:3px}
     <div class="row" id="rbIn" hidden>
       <span class="tag"><small>방 코드</small><b id="rbCode"></b></span>
       <span class="who" id="rbRole"></span>
-      <button class="rb" id="cp" type="button">초대 링크</button>
+      <button class="rb" id="cp" type="button">초대 링크 복사</button>
     </div>
     <div class="form" id="rbSet" hidden>
       <label for="names">참가자 (쉼표나 줄바꿈으로 구분, 최대 12명)
@@ -1340,10 +1340,11 @@ function openRoom(done){
   peer.on('connection',function(conn){
     conn.on('open',function(){net.conns.push(conn);broadcast();});
     conn.on('close',function(){net.conns=net.conns.filter(function(c){return c!==conn;});broadcast();});
-    conn.on('error',function(){});
+    conn.on('error',function(e){try{console.warn('[room] guest link error',e&&e.type,e);}catch(x){}});
   });
   peer.on('disconnected',function(){try{if(!peer.destroyed)peer.reconnect();}catch(e){}});
   peer.on('error',function(err){
+    try{console.warn('[room] host error',err&&err.type,err);}catch(x){}
     if(settled)return;
     if(err&&err.type==='unavailable-id'&&net.tries++<4){               /* 이미 쓰이는 코드면 다른 코드로 다시 */
       settled=true;clearTimeout(timer);try{peer.destroy();}catch(e){}openRoom(done);return;
@@ -1354,25 +1355,30 @@ function openRoom(done){
 /* 입장자: 방 코드의 이름표를 찾아 방장에게 직접 연결한다 */
 function joinRoom(code,done){
   if(typeof Peer!=='function'){done('lib');return;}
-  var peer,settled=false,timer;
-  function fin(err){
+  var peer,settled=false,timer,stage='중계 서버 연결';
+  function fin(err,detail){
     if(settled)return;settled=true;clearTimeout(timer);
     if(err){try{peer.destroy();}catch(e){}net.peer=null;net.conn=null;net.code='';}
-    done(err);
+    done(err,stage+(detail?' · '+detail:''));
   }
   try{peer=new Peer();}catch(e){done('lib');return;}
   net.peer=peer;net.code=code;
-  timer=setTimeout(function(){fin('net');},12000);
+  timer=setTimeout(function(){fin('net','시간 초과');},20000);
   peer.on('open',function(){
-    var conn=peer.connect(PREFIX+code,{reliable:true});
+    stage='방장에게 연결';msg('중계 서버에 연결됐습니다. 방장에게 연결하는 중입니다.');
+    var conn=peer.connect(PREFIX+code);
     net.conn=conn;
     conn.on('open',function(){fin(null);});
     conn.on('data',onHostData);
     conn.on('close',function(){if(settled&&net.conn===conn)lostHost();});
-    conn.on('error',function(){fin('net');});
+    conn.on('error',function(e){fin('net',e&&e.type?e.type:'연결 오류');});
   });
   peer.on('disconnected',function(){try{if(!peer.destroyed)peer.reconnect();}catch(e){}});
-  peer.on('error',function(err){fin(err&&err.type==='peer-unavailable'?'none':'net');});
+  peer.on('error',function(err){
+    var type=err&&err.type?err.type:'unknown';
+    try{console.warn('[room] join error',type,err);}catch(e){}
+    fin(type==='peer-unavailable'?'none':'net',type);
+  });
 }
 /* 방장이 보낸 상태를 받아 내 화면을 맞춘다. 받은 값은 믿지 않고 형식을 검사한다. */
 function onHostData(m){
@@ -1532,16 +1538,16 @@ function doJoin(raw){
   if(!code){msg('방 코드는 영문과 숫자 4자리입니다.');codeIn.focus();return;}
   if(net.peer)return;
   $('jn').disabled=$('mk').disabled=true;msg('방에 연결하는 중입니다.');
-  joinRoom(code,function(err){
+  joinRoom(code,function(err,where){
     $('jn').disabled=$('mk').disabled=false;
     if(err){
-      msg(err==='none'?'그 코드로 열린 방을 찾지 못했습니다. 코드가 맞는지, 방장이 방을 열어 둔 상태인지 확인해 주세요.'
+      msg((err==='none'?'그 코드로 열린 방을 찾지 못했습니다. 코드가 맞는지, 방장이 방을 열어 둔 상태인지 확인해 주세요.'
          :err==='lib'?'연결 기능을 불러오지 못했습니다. 인터넷 연결을 확인하고 새로고침해 주세요.'
-         :'방에 연결하지 못했습니다. 와이파이와 데이터를 바꿔서 다시 시도해 보세요.');
+         :'방에 연결하지 못했습니다. 와이파이와 데이터를 바꿔서 다시 시도해 보세요.')+(where?' [멈춘 곳: '+where+']':''));
       return;
     }
     clearRace();mode='setup';isHost=false;clock=null;
-    setHash('#'+code);renderBar();syncBtn();showBoard();keepAwake();
+    setHash('#'+code.toUpperCase());renderBar();syncBtn();showBoard();keepAwake();
     msg('방장과 연결됐습니다. 방장이 시작하면 이 화면에서도 같이 달립니다.');
     led('방장이 준비 중입니다');
   });
@@ -1559,7 +1565,7 @@ $('mk').addEventListener('click',function(){
   openRoom(function(ok){
     $('mk').disabled=$('jn').disabled=false;
     toSetup();keepAwake();
-    if(ok)setHash('#'+net.code);
+    if(ok)setHash('#'+net.code.toUpperCase());
     else msg('방 서버에 연결하지 못해 혼자 모드로 열었습니다. 이 화면에서 돌릴 수는 있지만 다른 사람은 들어올 수 없습니다. 잠시 뒤 나갔다가 방을 다시 만들어 보세요.');
   });
 });
@@ -1623,11 +1629,14 @@ $('reset').addEventListener('click',function(){
   toSetup();broadcast();                                       /* 들어와 있는 모두를 준비 화면으로 되돌린다 */
 });
 $('cp').addEventListener('click',function(){
-  var b=$('cp'),url=location.href.split('#')[0]+'#'+net.code;
+  var b=$('cp'),url=location.href.split('#')[0]+'#'+net.code.toUpperCase();
   if(!net.code)return;
-  function copied(){b.textContent='복사됨';setTimeout(function(){b.textContent='초대 링크';},1400);}
-  if(navigator.share){navigator.share({title:'난투 트랙 뽑기',text:'방 코드 '+net.code.toUpperCase(),url:url}).catch(function(){});return;}
-  if(navigator.clipboard)navigator.clipboard.writeText(url).then(copied,function(){});
+  function copied(){b.textContent='복사됨';setTimeout(function(){b.textContent='초대 링크 복사';},1400);}
+  function oldWay(){                                           /* 클립보드 API가 막힌 브라우저용 */
+    var t=document.createElement('textarea');t.value=url;t.setAttribute('readonly','');t.style.position='fixed';t.style.opacity='0';
+    document.body.appendChild(t);t.select();try{if(document.execCommand('copy'))copied();}catch(e){}document.body.removeChild(t);
+  }
+  if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(url).then(copied,oldWay);else oldWay();
 });
 window.addEventListener('hashchange',function(){
   var code=hashCode();
