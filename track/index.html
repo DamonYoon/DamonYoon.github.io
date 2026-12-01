@@ -153,6 +153,7 @@ button:focus-visible{outline:3px solid var(--chalk);outline-offset:3px}
 .chip::before{content:"";width:9px;height:9px;border-radius:50%;background:var(--dot,transparent)}
 .chip.plain::before{display:none}
 .chip[aria-pressed="true"]{background:var(--flood);color:var(--night);border-color:var(--flood)}
+.chip:disabled{opacity:.5}
 .credit{margin:6px 0 0;font-size:12px;line-height:1.5;color:var(--mute)}
 .credit a{color:var(--chalk)}
 #code{letter-spacing:.06em;font-size:15px}
@@ -238,6 +239,15 @@ button:focus-visible{outline:3px solid var(--chalk);outline-offset:3px}
     <div class="chips" id="focus" role="group" aria-label="따라갈 선수"></div>
   </div>
 
+  <div class="focus" id="speedRow" hidden>
+    <span id="speedLab">SPEED</span>
+    <div class="chips" id="speed" role="group" aria-label="재생 속도">
+      <button class="chip plain" type="button" data-sp="0.5" aria-pressed="false">0.5×</button>
+      <button class="chip plain" type="button" data-sp="1" aria-pressed="true">1×</button>
+      <button class="chip plain" type="button" data-sp="2" aria-pressed="false">2×</button>
+    </div>
+  </div>
+
   <div class="controls" id="controls" hidden>
     <button class="go alt" id="shuf" type="button" hidden>자리 섞기</button>
     <button class="go alt" id="cos" type="button" hidden>의상 바꾸기</button>
@@ -277,7 +287,8 @@ var NAMES=['선수1','선수2','선수3','선수4','선수5','선수6'], COLORS=
 var W=0,H=0,dpr=1,G={};
 var state='idle', round=0, busy=false, token=0, quiet=false;
 var mode='lobby', isHost=false, clock=null, tickId=0, replay=false;
-var pf=null, slowOn=false, zoom=1, sim=null, playT=0, evIdx=0, cam={x:0,y:0}, pops=[], hl=null, freeze=0, looping=false, last=0;
+var BASE=.8, speedX=1, drift=0;                                     /* 기본 재생 속도(예전의 80%)와 보는 사람이 고른 배속 */
+var pf=null, slowOn=false, zoom=1, wideK=0, sim=null, playT=0, evIdx=0, cam={x:0,y:0}, pops=[], hl=null, freeze=0, looping=false, last=0;
 var lanes=[], laneF=[], rankPos=[], focus='auto', COS=[], setUp=false, SEAT=null;
 var OUTFITS=['plain','runner','cape','chef','crown','gat','santa','ring','suit'];
 var parts=[], rings=[], beams=[], rain=0;
@@ -720,7 +731,8 @@ function focusId(T){
 function drawWorld(c,k,ox,oy){
   var i,T=playT,live=sim&&(state==='run'||state==='finished'),s=G.s,p,q;
   c.setTransform(dpr*k,0,0,dpr*k,-ox*dpr*k,-oy*dpr*k);
-  c.fillStyle='#12382B';c.fillRect(0,0,W,H);
+  var mx=Math.max(0,W*(1/k-1)/2)+2,my=Math.max(0,H*(1/k-1))+2;      /* 축소해서 그릴 때 더 보이는 바깥 여백 */
+  c.fillStyle='#12382B';c.fillRect(-mx,-my,W+mx*2,H+my*2);
   c.save();c.translate(SX(0),SY(0));c.scale(G.ppu,G.ppu);
   trackPath(c,ROUT+.9);c.fillStyle='#0E2C22';c.fill();
   trackPath(c,ROUT);c.fillStyle=TRACK;c.fill();
@@ -738,7 +750,7 @@ function drawWorld(c,k,ox,oy){
   /* 장애물 */
   if(sim&&state!=='shuffle')sim.obs.forEach(function(b){
     p=pos(b.x,b.lane);var bx=SX(p.x),by=SY(p.y);
-    if(bx<-80||bx>W+80||by<-80||by>H+80)return;
+    if(bx<-80-mx||bx>W+80+mx||by<-80-my||by>H+80+my)return;
     c.lineCap='round';c.lineJoin='round';
     if(b.type==='mud'){
       c.strokeStyle='#4A2F1C';c.lineWidth=GAP*G.ppu*.72;c.beginPath();
@@ -769,7 +781,7 @@ function drawWorld(c,k,ox,oy){
   }
   list.sort(function(a,b){return a.y-b.y;});
   list.forEach(function(o){
-    if(o.sx<-60||o.sx>W+60||o.y<-40||o.y>H+70)return;
+    if(o.sx<-60-mx||o.sx>W+60+mx||o.y<-40-my||o.y>H+70+my)return;
     var f=o.face;
     c.fillStyle='rgba(13,20,34,.28)';c.beginPath();c.ellipse(o.sx,o.y+1,13*s,3.5*s,0,0,7);c.fill();
     if(o.boost){                                                                 /* 부스터: 잔상과 불꽃 */
@@ -845,7 +857,7 @@ function drawWorld(c,k,ox,oy){
   });
   /* 이름표 */
   list.forEach(function(o){
-    if(o.sx<-30||o.sx>W+30||o.y<-10||o.y>H+60)return;
+    if(o.sx<-30-mx||o.sx>W+30+mx||o.y<-10-my||o.y>H+60+my)return;
     var hush=pf&&!pf.done&&sim.photo&&(o.id===sim.photo.a.id||o.id===sim.photo.b.id);   /* 판독 중인 두 선수는 등수를 감춘다 */
     var text=o.place&&!hush?o.place+'등 '+o.name:o.name,ty=o.y-(o.pose==='down'?22:o.pose==='crouch'?34:(o.pose==='set'||o.pose==='set2')?30:o.pose==='cramp'?50:({chef:54,crown:50,gat:50,santa:52}[o.cos]||46))*s+o.lift*s,tx=o.sx;
     if(o.booth)ty=o.y-54*s;
@@ -853,7 +865,7 @@ function drawWorld(c,k,ox,oy){
     var crouching=o.pose==='set'||o.pose==='set2';
     if(crouching){tx=o.sx-13*s*o.fwd;ty=o.y-9*s;}                /* 출발 자세에서는 이름표를 몸 뒤에 둬서 선수가 가려지지 않게 */
     tag(c,text,tx,ty,o.color,crouching);
-    if(o.id===fid&&N>1&&!crouching){c.fillStyle=FLOOD;c.beginPath();c.moveTo(tx,ty-10);c.lineTo(tx-5,ty-18);c.lineTo(tx+5,ty-18);c.fill();}
+    if(o.id===fid&&N>1&&!crouching&&!(typeof focus!=='number'&&wideOn())){   /* 결승선 캠에서는 당첨 자리 표시를 숨겨 결과를 미리 알리지 않는다 */c.fillStyle=FLOOD;c.beginPath();c.moveTo(tx,ty-10);c.lineTo(tx-5,ty-18);c.lineTo(tx+5,ty-18);c.fill();}
   });
   /* 효과 글자 */
   c.textAlign='center';c.textBaseline='middle';c.lineJoin='round';
@@ -968,10 +980,15 @@ function drawPhoto(c){
 function draw(){
   var c=tctx,i,T=playT,live=sim&&(state==='run'||state==='finished'),s=G.s,wd=drawWorld(c,zoom,W/2*(1-1/zoom),G.cy*(1-1/zoom)),list=wd.list;
   c.setTransform(dpr,0,0,dpr,0,0);
-  if(zoom>1.02){                                              /* 슬로모션 중에는 가장자리를 어둡게 */
-    var vg=c.createRadialGradient(W/2,G.cy,H*.25,W/2,G.cy,H*.75);
-    vg.addColorStop(0,'rgba(5,8,15,0)');vg.addColorStop(1,'rgba(5,8,15,'+Math.min(.6,(zoom-1)*1.5).toFixed(3)+')');
+  if(wideK>.02){                                              /* 결승선 캠: 가장자리를 살짝 어둡게 하고 중계 화면처럼 표시를 단다 */
+    var vg=c.createRadialGradient(W/2,G.cy,H*.3,W/2,G.cy,H*.8);
+    vg.addColorStop(0,'rgba(5,8,15,0)');vg.addColorStop(1,'rgba(5,8,15,'+(.42*wideK).toFixed(3)+')');
     c.fillStyle=vg;c.fillRect(0,0,W,H);
+    c.globalAlpha=wideK;c.font='700 11px "Barlow Condensed","IBM Plex Sans KR",sans-serif';c.textAlign='left';c.textBaseline='middle';
+    var fcap='FINISH CAM · SLOW',fcw=c.measureText(fcap).width+24;
+    rr(c,8,H-27,fcw,19,9);c.fillStyle='rgba(13,20,34,.82)';c.fill();
+    c.fillStyle=Math.floor(Date.now()/400)%2?'#FF5A4F':'rgba(255,90,79,.35)';c.beginPath();c.arc(18,H-17.5,3.5,0,7);c.fill();
+    c.fillStyle=CHALK;c.fillText(fcap,26,H-17);c.globalAlpha=1;
   }
   /* 액션 캠: 사건의 주인공을 가운데에 두고 장면을 따로 한 번 더 그린다 */
   if(live&&!slowOn&&hl&&T>=hl.t0&&T<hl.t0+hl.dur){
@@ -1135,7 +1152,7 @@ function syncBtn(){
   $('wait').textContent=setup?'방장이 준비 중입니다':rewatch?'다시 보는 중':clock&&Date.now()<clock.t0?'출발 대기 중':'경기 중';
   track.style.cursor=mode==='room'?'pointer':'';
   $('controls').hidden=mode==='lobby';
-  $('focusRow').hidden=mode==='lobby';
+  $('focusRow').hidden=$('speedRow').hidden=mode==='lobby';markSpeed();
 }
 function pop(text,r,color){pops.push({text:text,x:xAt(r,playT),lane:r.lane,t0:playT,color:color||CHALK});}
 function up3(f){tone(f,.5,'sawtooth',.05);tone(f*2,.45,'sawtooth',.05,.1);tone(f*4,.4,'sawtooth',.04,.2);}
@@ -1191,8 +1208,14 @@ function impact(r){
   setTimeout(function(){if(my===token)showBib(name);},calm?150:800);
   setTimeout(function(){if(my===token){busy=false;syncBtn();}},calm?400:1600);
 }
+function wideOn(){return !!sim&&state==='run'&&(slowOn||(pf&&!pf.done));}
+function wideZoom(){                                           /* 모든 레인이 한 화면에 들어오는 배율 */
+  var half=GAP*N/2*G.ppu;
+  return Math.max(.6,Math.min(1.25,(H-G.cy-14)/half,(G.cy-112)/half));
+}
 function camGoal(){
-  var id=slowOn&&sim?sim.target.id:focusId(playT);              /* 슬로모션 동안은 당첨 선수를 비춘다 */
+  if(wideOn())return {x:-3.5,y:RIN+GAP*N/2};                   /* 결승선 캠: 누가 당첨인지 화면이 먼저 알려 주지 않게 결승선 앞 전체를 고정해서 보여 준다 */
+  var id=focusId(playT);
   if(id<0||!sim||(state!=='run'&&state!=='finished'))return pos(0,(N-1)/2);
   var r=sim.rs[id];return pos(xAt(r,playT),r.lane);
 }
@@ -1210,18 +1233,18 @@ function update(dt){
     if(pf.t>PWAIT+.3&&!pf.said){pf.said=true;tone(1047,.2,'triangle',.08);tone(1568,.3,'triangle',.07,.12);led('사진 판독 · '+sim.photo.gap.toFixed(3)+'초 차',true);}
     if(pf.t>PWAIT+.9){pf.done=true;impact(sim.target);}
   }else if(state==='run'){
-    var Tg=sim.target,rate=1,dist=D-xAt(Tg,playT);
+    var sp=BASE*speedX,Tg=sim.target,rate=sp,dist=D-xAt(Tg,playT),lo=Math.min(.17,sp);   /* 배속은 달리는 구간에만 걸리고 결승선 슬로모션은 언제나 같은 속도다 */
     /* 당첨 순간 슬로모션: 결승선 8m 앞부터 서서히 느려져 통과 직후까지 이어진다 */
     var slowNow=false,Ph=sim.photo,dl=Ph?D-xAt(Ph.a,playT):99;
     if(Ph&&!reduce&&playT<Ph.at&&dl<8){                          /* 접전이면 둘 중 앞선 선수가 결승선 8m 앞에 올 때부터 느려진다 */
-      rate=dl>1.5?.17+.83*(dl-1.5)/6.5:.17;slowNow=true;
+      rate=dl>1.5?lo+(sp-lo)*(dl-1.5)/6.5:lo;slowNow=true;
     }else if(playT>=sim.fPrev&&playT<sim.fK){
-      if(K===N&&N>1&&dist>8)rate=2.4;
-      else if(dist<8&&!reduce){rate=dist>1.5?.17+.83*(dist-1.5)/6.5:.17;slowNow=true;}
+      if(K===N&&N>1&&dist>8)rate=2.4*speedX;
+      else if(dist<8&&!reduce){rate=dist>1.5?lo+(sp-lo)*(dist-1.5)/6.5:lo;slowNow=true;}
     }else if(playT>=sim.fK&&playT<sim.fK+.4&&!reduce&&!quiet){rate=.17;slowNow=true;}
-    if(slowNow&&!slowOn){tone(60,.25,'sine',.3);tone(60,.25,'sine',.3,.32);ledEl.textContent='결승선 직전 · '+Tg.name;ledAt=Date.now();}
+    if(slowNow&&!slowOn){tone(60,.25,'sine',.3);tone(60,.25,'sine',.3,.32);ledEl.textContent='결승선 직전 · '+(Ph?Ph.a.name+' vs '+Ph.b.name:Tg.name);ledAt=Date.now();}
     slowOn=slowNow;
-    zoom+=((slowNow?1.4:1)-zoom)*Math.min(1,dt*(slowNow?3:5));
+    if(drift&&!slowNow){var fix=Math.max(-dt*rate*.3,Math.min(dt*rate*.3,drift));playT+=fix;drift-=fix;}else if(slowNow)drift=0;
     playT+=dt*rate;
     while(evIdx<sim.events.length&&sim.events[evIdx].t<=playT)fire(sim.events[evIdx++]);
     var ord=sim.rs.slice().sort(function(p,q){
@@ -1236,6 +1259,9 @@ function update(dt){
     }
     if(playT>=sim.end){state='finished';ord.forEach(function(r,idx){rankPos[r.id]=idx;});}
   }
+  var wd=wideOn();
+  wideK+=((wd?1:0)-wideK)*Math.min(1,dt*4);
+  if(state==='run')zoom+=((wd?wideZoom():1)-zoom)*Math.min(1,dt*3);
   g=camGoal();
   cam.x+=(g.x-cam.x)*Math.min(1,dt*5);cam.y+=(g.y-cam.y)*Math.min(1,dt*5);
 }
@@ -1245,8 +1271,8 @@ function frame(now){
   var dt=Math.min(.05,(now-last)/1000);last=now;
   if(freeze>0)freeze-=dt;else{update(dt);stepFx(dt);}
   draw();
-  if(state!=='run'){slowOn=false;zoom+=(1-zoom)*Math.min(1,dt*5);}
-  if(state==='shuffle'||state==='run'||fxBusy()||freeze>0||camMoving()||lanesMoving()||zoom>1.005||(pf&&pf.t<PWAIT+1.2))requestAnimationFrame(frame);
+  if(state!=='run'){slowOn=false;zoom+=(1-zoom)*Math.min(1,dt*5);wideK+=(0-wideK)*Math.min(1,dt*5);}
+  if(state==='shuffle'||state==='run'||fxBusy()||freeze>0||camMoving()||lanesMoving()||Math.abs(zoom-1)>.005||wideK>.02||(pf&&pf.t<PWAIT+1.2))requestAnimationFrame(frame);
   else{looping=false;stepFx(0);}
 }
 function kick(){if(looping)return;looping=true;last=performance.now();requestAnimationFrame(frame);}
@@ -1256,12 +1282,12 @@ function play(spec,elapsed){
   var my=++token,skip=elapsed>500;
   busy=true;quiet=false;syncBtn();
   bib.hidden=true;parts=[];rings=[];beams=[];rain=0;freeze=0;pops=[];
-  playT=0;evIdx=0;hl=null;pf=null;slowOn=false;zoom=1;
+  playT=0;evIdx=0;hl=null;pf=null;slowOn=false;zoom=1;wideK=0;drift=0;
   sim=simulate(spec.seed);
   sim.rs.forEach(function(r){lanes[r.id]=laneF[r.id]=r.lane;});
   if(!skip){showCount('탕!',true);bang(.25,.4);tone(880,.3,'square',.07);}
   else{
-    playT=elapsed/1000;
+    playT=elapsed/1000*BASE;
     quiet=playT>=sim.fK;                                       /* 이미 당첨자가 들어온 뒤라면 결과만 보여 준다 */
     if(quiet){
       playT=sim.end;evIdx=sim.events.length;state='finished';sim.rs.forEach(function(r){rankPos[r.id]=r.place-1;});
@@ -1437,7 +1463,11 @@ function headCount(){
 }
 function snapshot(){
   var n=headCount();
-  if(mode==='room'&&clock)return {t:'start',h:net.me,cfg:wire(clock.cfg),seed:clock.spec.seed,at:clock.t0,now:Date.now(),n:n};
+  if(mode==='room'&&clock){
+    var m={t:'start',h:net.me,cfg:wire(clock.cfg),seed:clock.spec.seed,at:clock.t0,now:Date.now(),n:n,sp:speedX};
+    if(state==='run'&&!replay&&!pf&&!slowOn)m.pt=Math.round(playT*1000)/1000;   /* 달리는 중이면 지금 경기 시각도 보내 화면들이 어긋나지 않게 한다 */
+    return m;
+  }
   return {t:'setup',h:net.me,cfg:wire(readForm()||saved()),now:Date.now(),n:n};
 }
 function broadcast(){
@@ -1524,7 +1554,8 @@ function onHostData(m){
   net.last=Date.now();
   if(net.stale){net.stale=false;msg('방장과 다시 연결됐습니다.');}
   var key=m.t+'|'+(m.t==='start'?m.seed+'|'+m.at+'|':'')+JSON.stringify(wire(cfg));
-  if(key===net.key){showPeers();return;}                         /* 3초마다 오는 같은 상태는 다시 그리지 않는다 */
+  var sp=m.sp===.5||m.sp===2?m.sp:1;
+  if(key===net.key){if(m.t==='start')syncPlay(m,sp);showPeers();return;}   /* 3초마다 오는 같은 상태는 다시 그리지 않고 속도와 시각만 맞춘다 */
   if(m.t==='setup'){
     net.key=key;
     var same=mode==='setup'&&NAMES.length===cfg.names.length&&NAMES.join('\n')===cfg.names.join('\n'),keep=laneF.slice();
@@ -1536,9 +1567,18 @@ function onHostData(m){
   }else if(m.t==='start'&&typeof m.seed==='number'&&typeof m.at==='number'){
     net.key=key;
     var seed=Math.abs(m.seed|0)%2147483647,t0=m.at+net.off;      /* 방장 시계의 출발 시각을 내 시계로 옮긴다. 폰 시계가 달라도 맞는다 */
-    if(!(clock&&mode==='room'&&clock.spec.seed===seed))startRace(cfg,seed,t0);
+    if(!(clock&&mode==='room'&&clock.spec.seed===seed)){startRace(cfg,seed,t0);speedX=sp;markSpeed();}
   }
   showPeers();
+}
+/* 방장의 배속과 경기 시각에 내 화면을 맞춘다. 조금 어긋났으면 살짝 빠르거나 느리게 달려 따라잡고, 많이 뒤처졌으면(화면을 껐다 켠 경우) 건너뛴다. */
+function syncPlay(m,sp){
+  if(replay||mode!=='room'||!clock)return;
+  if(speedX!==sp){speedX=sp;markSpeed();kick();}
+  if(typeof m.pt!=='number'||state!=='run'||!sim||pf||slowOn||net.off===null)return;
+  var lag=Math.max(0,Math.min(2,(Date.now()-net.off-m.now)/1000)),want=m.pt+lag*BASE*sp,d=want-playT;
+  if(d>1.5){play(clock.spec,want/BASE*1000);return;}
+  drift=Math.abs(d)<.06?0:Math.max(-1.5,d);
 }
 function lostHost(){
   var code=net.code;
@@ -1596,6 +1636,21 @@ function buildChips(){
   NAMES.forEach(function(n,i){add(i,n,COLORS[i]);});
   markChips();
 }
+/* 배속: 방에서는 방장이 고른 속도가 모든 화면에 같이 걸린다. 입장자는 다시 보기에서만 직접 고를 수 있다. */
+function canSpeed(){return isHost||replay||mode==='lobby';}
+function markSpeed(){
+  var ok=canSpeed();
+  Array.prototype.forEach.call($('speed').children,function(o){o.setAttribute('aria-pressed',String(+o.getAttribute('data-sp')===speedX));o.disabled=!ok;});
+  $('speedLab').textContent=ok?'SPEED':'SPEED · 방장';
+}
+Array.prototype.forEach.call($('speed').children,function(b){
+  b.addEventListener('click',function(){
+    if(!canSpeed())return;
+    speedX=+b.getAttribute('data-sp')||1;markSpeed();
+    tone(speedX>1?880:speedX<1?330:560,.05,'square',.04);kick();
+    if(isHost)broadcast();
+  });
+});
 /* 순위표의 이름을 누르면 그 선수를 따라간다 */
 board.addEventListener('click',function(e){
   if(!rankBox||!sim||(state!=='run'&&state!=='finished'))return;
@@ -1622,7 +1677,7 @@ function renderBar(){
   showPeers();
 }
 function clearRace(){
-  pf=null;slowOn=false;zoom=1;setUp=false;token++;busy=false;replay=false;state='idle';sim=null;playT=0;evIdx=0;hl=null;pops=[];
+  pf=null;slowOn=false;zoom=1;wideK=0;setUp=false;token++;busy=false;replay=false;state='idle';sim=null;playT=0;evIdx=0;hl=null;pops=[];
   parts=[];rings=[];beams=[];rain=0;freeze=0;bib.hidden=true;
   if(tickId){clearInterval(tickId);tickId=0;}
 }
