@@ -1486,6 +1486,7 @@ function joinRoom(code,done){
   var settled=false,timer,hello,link,base=PREFIX+code,stage='중계 서버 연결';
   function fin(err,detail){
     if(settled)return;settled=true;clearTimeout(timer);clearInterval(hello);
+    if(net.link!==link)return;                                   /* 기다리는 사이에 방을 나갔다 */
     if(err){link.close();net=blankNet();done(err,stage+(detail?' · '+detail:''));return;}
     net.timer=setInterval(function(){
       net.ticks++;
@@ -1509,7 +1510,7 @@ function joinRoom(code,done){
     if(!settled&&stage==='중계 서버 연결'){stage='방장 응답 대기';msg('중계 서버에 연결됐습니다. 방장의 응답을 기다리는 중입니다.');}
     hi();
   });
-  hello=setInterval(function(){if(link.up())hi();},1500);
+  hello=setInterval(function(){if(net.link!==link)fin('gone');else if(link.up())hi();},1500);
   timer=setTimeout(function(){fin(link.up()?'none':'net','시간 초과');},12000);
 }
 /* 방장이 보낸 상태를 받아 내 화면을 맞춘다. 받은 값은 믿지 않고 형식을 검사한다. */
@@ -1612,11 +1613,11 @@ function markChips(){
 }
 function useCfgSeats(cfg){SEAT=cfg.seat||null;seatsOf(null,cfg);save(cfg);}
 function useCfg(cfg){applyCfg(cfg);focus='auto';buildChips();layout();}
-function showPeers(){$('rbRole').textContent=net.code?'접속 '+net.n+'명':'';}
+function showPeers(){$('rbRole').textContent=!net.code?'':isHost||net.host?'접속 '+net.n+'명':'연결 중';}
 function renderBar(){
   var inRoom=mode!=='lobby';
   $('rbIdle').hidden=inRoom;$('rbSet').hidden=!(mode==='setup'&&isHost);$('rbIn').hidden=!(inRoom&&net.code);
-  $('rhead').hidden=!inRoom;$('rTitle').textContent=!net.code?'혼자 모드':isHost?'내 방 · 방장':'입장한 방 · 관전';
+  $('rhead').hidden=!inRoom;$('rTitle').textContent=!net.code?'혼자 모드':isHost?'내 방 · 방장':net.host?'입장한 방 · 관전':'입장하는 중';
   if(net.code)$('rbCode').textContent=net.code.toUpperCase();
   showPeers();
 }
@@ -1627,7 +1628,7 @@ function clearRace(){
 }
 function snapCam(){var g=camGoal();cam={x:g.x,y:g.y};}
 function toLobby(){
-  netClose();
+  netClose();$('jn').disabled=$('mk').disabled=false;
   clearRace();mode='lobby';isHost=false;clock=null;setHash('');
   useCfg(saved());snapCam();renderBar();syncBtn();stepFx(0);draw();
   msg('방을 만들면 4자리 코드가 나옵니다. 코드나 초대 링크로 들어온 사람은 방장과 같은 화면을 실시간으로 봅니다. 로그인은 필요 없습니다.');
@@ -1674,23 +1675,26 @@ function clockTick(){
   play(clock.spec,-left);
 }
 function roomCodeOf(text){var c=String(text||'').toLowerCase().replace(/[^a-z0-9]/g,'');return c.length===4?c:'';}
-function doJoin(raw){
+function doJoin(raw,direct){                                   /* direct: 초대 링크로 들어온 경우. 답을 기다리지 않고 방 화면부터 보여 준다 */
   var code=roomCodeOf(raw);
   if(!code){msg('방 코드는 영문과 숫자 4자리입니다.');codeIn.focus();return;}
   if(net.link)return;
+  function enter(){clearRace();mode='setup';isHost=false;clock=null;setHash('#'+code.toUpperCase());renderBar();syncBtn();keepAwake();}
   $('jn').disabled=$('mk').disabled=true;msg('방에 연결하는 중입니다.');
   joinRoom(code,function(err,where){
     $('jn').disabled=$('mk').disabled=false;
     if(err){
+      if(direct){toLobby();codeIn.value=code.toUpperCase();}
       msg((err==='none'?'그 코드로 열린 방을 찾지 못했습니다. 코드가 맞는지, 방장이 방을 열어 둔 상태인지 확인해 주세요.'
          :'중계 서버에 연결하지 못했습니다. 인터넷 연결을 확인하고 다시 시도해 주세요.')+(where?' [멈춘 곳: '+where+']':''));
       return;
     }
-    clearRace();mode='setup';isHost=false;clock=null;
-    setHash('#'+code.toUpperCase());renderBar();syncBtn();showBoard();keepAwake();
+    if(direct)renderBar();else enter();
+    showBoard();
     msg('방장과 연결됐습니다. 방장이 시작하면 이 화면에서도 같이 달립니다.');
     led('방장이 준비 중입니다');
   });
+  if(direct){enter();msg('방에 들어가는 중입니다. 방장의 응답을 기다리고 있습니다.');led('방에 들어가는 중입니다',true);}
 }
 function hashCode(){var m=/^#([a-z0-9]{4})$/i.exec(location.hash||'');return m?m[1].toLowerCase():'';}
 function showBoard(){try{board.scrollIntoView({block:'center',behavior:reduce?'auto':'smooth'});}catch(e){}}   /* 누른 결과가 보이도록 트랙으로 화면을 옮긴다 */
@@ -1780,7 +1784,7 @@ $('cp').addEventListener('click',function(){
 });
 window.addEventListener('hashchange',function(){
   var code=hashCode();
-  if(code&&mode==='lobby'&&!net.link){codeIn.value=code.toUpperCase();doJoin(code);}
+  if(code&&mode==='lobby'&&!net.link){codeIn.value=code.toUpperCase();doJoin(code,true);}
 });
 
 /* ---------- 시작 ---------- */
@@ -1798,7 +1802,7 @@ if(document.fonts&&document.fonts.load){
     document.fonts.load('20px "Black Han Sans"','미끄덩')
   ]).then(draw,draw);
 }
-if(bootCode){codeIn.value=bootCode.toUpperCase();doJoin(bootCode);}
+if(bootCode){codeIn.value=bootCode.toUpperCase();doJoin(bootCode,true);}
 })();
 </script>
 </body>
